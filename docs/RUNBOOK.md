@@ -34,8 +34,10 @@ por revogação de console, `DeleteStack` e build de limpeza.
 ```bash
 GAME_ACCOUNTS_TABLE=aws-jam-Game-Accounts \
 GAME_SESSIONS_TABLE=aws-jam-Game-Sessions \
+GAME_PROGRESS_TABLE=aws-jam-Game-Progress \
 CLEANUP_PROJECT_NAME=aws-jam-account-cleanup \
-AWS_REGION=us-east-1 ALERT_EMAIL=leandro.lx3@gmail.com \
+AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1 \
+ALERT_EMAIL=leandro.lx3@gmail.com \
 .venv/bin/python - <<'PY'
 import sys, os, boto3
 sys.path.insert(0, 'layers/utils-layer')
@@ -48,6 +50,12 @@ s = t.get_item(Key={'session_id': SID})['Item']
 print(session_teardown.end_session(t, s, get_account_manager(), reason='encerrada manualmente'))
 PY
 ```
+
+Sem `GAME_PROGRESS_TABLE` o encerramento funciona, mas imprime
+`Could not clear the playing flag` e deixa o chip do aluno em
+`in_progress` até o próximo start — a escrita de progresso é best-effort
+e não derruba o teardown. `AWS_DEFAULT_REGION` é o que o boto3 avulso lê;
+`AWS_REGION` sozinho não basta.
 
 ## Devolver uma conta em quarentena
 
