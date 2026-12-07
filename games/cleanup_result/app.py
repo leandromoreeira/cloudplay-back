@@ -15,7 +15,7 @@ from botocore.exceptions import ClientError
 
 # Import from Lambda Layer
 from account_manager import get_account_manager
-from account_sweep import client_factory, leftovers
+from account_sweep import client_factory, sweep
 
 # How many times a wipe may fail before a person has to look at it.
 MAX_ATTEMPTS = int(os.environ.get('MAX_CLEANUP_ATTEMPTS', '3'))
@@ -91,8 +91,13 @@ def _still_standing(account_manager, account_id):
     been wrong: a bucket it could not read vanished from its inventory
     instead of failing the run. This asks the account directly, and an
     answer it cannot get counts as something being there.
+
+    The sweep also puts the account-wide settings back on its way through —
+    they are not resources, the nuke never sees them, and leaving one on is
+    what cost eight days of EC2 failures in game106. It owns the clock for
+    both halves; the budget has to cover the whole call, not each part.
     """
-    return leftovers(client_factory(account_manager, account_id))
+    return sweep(client_factory(account_manager, account_id))
 
 
 def lambda_handler(event, context):

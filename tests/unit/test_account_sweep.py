@@ -12,6 +12,7 @@ from botocore.exceptions import ClientError, UnknownServiceError
 
 from account_sweep import (
     BUDGET_SECONDS, PROBE_CONFIG, PROBES, Probe, client_factory, leftovers,
+    reset_account_settings, sweep,
 )
 
 ACCOUNT = '111111111111'
@@ -263,3 +264,209 @@ def test_the_budget_leaves_the_function_room_to_write_the_answer():
     # far enough under it that the last probe, the two AssumeRole calls and
     # the DynamoDB write all still fit.
     assert BUDGET_SECONDS <= 60
+
+
+# --- account-wide settings the nuke never sees ------------------------------
+
+GAME_KEY = 'arn:aws:kms:us-east-1:111111111111:key/d9c975a1-c823-44d4-92e6-b5440ce2df92'
+# What GetEbsDefaultKmsKeyId really returns after a reset (seen on
+# 639793187465): the bare ARN of aws/ebs, not the alias.
+AWS_KEY = 'arn:aws:kms:us-east-1:111111111111:key/236f6c82-e5d0-41f0-a619-2b6bb7cecd55'
+# What an account that never touched the setting reports.
+AWS_ALIAS = 'alias/aws/ebs'
+
+
+class FakeEc2:
+    """The two account settings, with the four calls that read and change them."""
+
+    def __init__(self, enabled=False, key=AWS_ALIAS, stuck=False, error=None):
+        self.enabled, self.key, self.stuck, self.error = enabled, key, stuck, error
+        self.calls = []
+
+    def _call(self, name):
+        self.calls.append(name)
+        if self.error:
+            raise self.error
+
+    def get_ebs_encryption_by_default(self):
+        self._call('get_encryption')
+        return {'EbsEncryptionByDefault': self.enabled}
+
+    def get_ebs_default_kms_key_id(self):
+        self._call('get_key')
+        return {'KmsKeyId': self.key}
+
+    def disable_ebs_encryption_by_default(self):
+        self._call('disable')
+        if not self.stuck:
+            self.enabled = False
+        return {'EbsEncryptionByDefault': self.enabled}
+
+    def reset_ebs_default_kms_key_id(self):
+        self._call('reset')
+        if not self.stuck:
+            self.key = AWS_KEY
+        return {'KmsKeyId': self.key}
+
+
+class FakeKms:
+    """Knows who manages each key; keys missing from `keys` no longer exist."""
+
+    def __init__(self, keys=None):
+        self.keys = {AWS_KEY: 'AWS', GAME_KEY: 'CUSTOMER'} if keys is None else keys
+
+    def describe_key(self, KeyId):
+        if KeyId not in self.keys:
+            raise ClientError({'Error': {'Code': 'NotFoundException', 'Message': 'gone'}},
+                              'DescribeKey')
+        return {'KeyMetadata': {'KeyManager': self.keys[KeyId]}}
+
+
+def settings(ec2, kms=None):
+    return clients(ec2=ec2, kms=kms or FakeKms())
+
+
+def test_the_game106_leftover_is_switched_off_and_the_account_counts_as_clean():
+    """26/11/2026: on, pointing to a key pending deletion. Every EC2 launch died."""
+    ec2 = FakeEc2(enabled=True, key=GAME_KEY)
+
+    found = reset_account_settings(settings(ec2))
+
+    assert found == []
+    assert ec2.enabled is False
+    assert ec2.key == AWS_KEY
+
+
+def test_a_key_that_no_longer_exists_is_reset():
+    # Seven days after the session the game's key is gone for good.
+    ec2 = FakeEc2(enabled=True, key=GAME_KEY)
+
+    found = reset_account_settings(settings(ec2, FakeKms({AWS_KEY: 'AWS'})))
+
+    assert found == []
+    assert ec2.key == AWS_KEY
+
+
+def test_an_untouched_account_is_only_read():
+    ec2 = FakeEc2()
+
+    assert reset_account_settings(settings(ec2)) == []
+    assert 'disable' not in ec2.calls
+    assert 'reset' not in ec2.calls
+
+
+def test_the_aws_key_reported_by_its_arn_counts_as_clean():
+    """
+    After a reset the account reports aws/ebs by its key ARN. Judging by the
+    text would call every account cleaned this way dirty, forever.
+    """
+    ec2 = FakeEc2(key=AWS_KEY)
+
+    assert reset_account_settings(settings(ec2)) == []
+    assert 'reset' not in ec2.calls
+
+
+def test_a_custom_key_left_behind_with_encryption_off_is_reset_too():
+    # Off now, but the next game that switches it on would inherit a dead key.
+    ec2 = FakeEc2(enabled=False, key=GAME_KEY)
+
+    assert reset_account_settings(settings(ec2)) == []
+    assert ec2.key == AWS_KEY
+
+
+def test_a_reset_that_did_not_take_keeps_the_account_out_of_the_pool():
+    # The game106 Delete swallowed its own failure. This one reads back.
+    ec2 = FakeEc2(enabled=True, key=GAME_KEY, stuck=True)
+
+    found = reset_account_settings(settings(ec2))
+
+    assert len(found) == 1
+    assert 'EBS encryption by default' in found[0]
+    assert GAME_KEY in found[0]
+
+
+def test_a_reset_nobody_could_attempt_counts_as_dirty():
+    ec2 = FakeEc2(enabled=True, key=GAME_KEY, error=denied('GetEbsEncryptionByDefault'))
+
+    found = reset_account_settings(settings(ec2))
+
+    assert len(found) == 1
+    assert 'could not be reset' in found[0]
+
+
+def test_a_key_kms_will_not_describe_counts_as_dirty():
+    class DeniedKms:
+        def describe_key(self, KeyId):
+            raise denied('DescribeKey')
+
+    found = reset_account_settings(settings(FakeEc2(key=GAME_KEY), DeniedKms()))
+
+    assert len(found) == 1
+    assert 'could not be reset' in found[0]
+
+
+# --- one clock for the whole sweep ------------------------------------------
+
+def test_the_reset_stops_rather_than_running_past_its_deadline():
+    # Half a minute per reading: there is time to read the setting and none
+    # left to change it.
+    ec2 = FakeEc2(enabled=True, key=GAME_KEY)
+
+    found = reset_account_settings(settings(ec2), now=Clock(step=30))
+
+    assert found == ['EBS encryption by default: could not be reset (out of time)']
+    assert 'disable' not in ec2.calls
+
+
+def test_the_reset_and_the_probes_share_one_clock():
+    """
+    Two budgets back to back outlive the 120s the Lambda gets, and a timeout
+    is a SIGKILL: no report, and the account is left CLEANING with no
+    cleanup_failed_at. The probes have to inherit a clock that already ran
+    out, not start a second one.
+    """
+    asked = []
+
+    class Watched:
+        def list_buckets(self):
+            asked.append('s3')
+            return {'Buckets': []}
+
+    found = sweep(
+        clients(
+            ec2=FakeEc2(enabled=True, key=GAME_KEY), kms=FakeKms(),
+            s3=Watched(), **{'vpc-lattice': FakeClient()},
+        ),
+        now=Clock(step=30),
+    )
+
+    assert asked == []
+    assert len(found) == 5
+    assert all('out of time' in line for line in found)
+
+
+def test_a_clean_account_passes_the_whole_sweep():
+    ec2 = FakeEc2()
+
+    found = sweep(clients(
+        ec2=ec2, kms=FakeKms(),
+        s3=FakeClient(list_buckets={'Buckets': []}),
+        **{'vpc-lattice': FakeClient()},
+    ))
+
+    # The one answer that releases an account, and it takes both halves.
+    assert found == []
+    assert 'disable' not in ec2.calls
+
+
+def test_the_sweep_reports_a_setting_and_a_leftover_in_the_same_breath():
+    found = sweep(clients(
+        ec2=FakeEc2(enabled=True, key=GAME_KEY, stuck=True), kms=FakeKms(),
+        s3=FakeClient(list_buckets={'Buckets': [{'Name': 'jam-1'}]}),
+        **{'vpc-lattice': FakeClient()},
+    ))
+
+    # Settings first: they are what the nuke cannot see.
+    assert len(found) == 2
+    assert found[0].startswith('EBS encryption by default')
+    assert found[1] == 'S3 bucket jam-1'

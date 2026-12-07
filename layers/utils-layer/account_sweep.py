@@ -45,10 +45,18 @@ PROBE_CONFIG = Config(
     retries={'max_attempts': 2, 'mode': 'standard'},
 )
 
-# Wall clock for the whole sweep, checked between probes. The per-call config
-# bounds one call; this bounds the sum, so there is always time left to write
-# the answer down. Deliberately well under the function's own timeout.
+# Wall clock for the whole sweep — the settings reset and the probes
+# together, not one budget each. The per-call config bounds one call; this
+# bounds the sum, so there is always time left to write the answer down.
+# Deliberately well under the function's own timeout.
 BUDGET_SECONDS = 45
+
+# What the one account-wide setting is called in every line this reports.
+EBS_DEFAULT = 'EBS encryption by default'
+
+
+class _OutOfTime(Exception):
+    """The sweep's clock ran out before this call was made."""
 
 # service:     the boto3 client to build inside the game account
 # operation:   a list call that needs no parent resource
@@ -77,8 +85,7 @@ PROBES = (
 )
 
 
-def leftovers(client_for, probes=PROBES, budget_seconds=BUDGET_SECONDS,
-              now=time.monotonic):
+def leftovers(client_for, probes=PROBES, deadline=None, now=time.monotonic):
     """
     Everything still standing in the account, as lines a person can read.
 
@@ -89,12 +96,14 @@ def leftovers(client_for, probes=PROBES, budget_seconds=BUDGET_SECONDS,
     and the first page answers it. Counting them exactly would cost calls
     and change no decision.
 
-    Past `budget_seconds` the remaining probes are reported as unchecked
-    rather than attempted — which counts against the account, like every
-    other answer this cannot get.
+    Past `deadline` the remaining probes are reported as unchecked rather
+    than attempted — which counts against the account, like every other
+    answer this cannot get. Given none, it takes the whole budget for
+    itself; `sweep` passes the one it shares with the settings reset.
     """
     found = []
-    deadline = now() + budget_seconds
+    if deadline is None:
+        deadline = now() + BUDGET_SECONDS
 
     for probe in probes:
         if now() >= deadline:
@@ -125,11 +134,115 @@ def leftovers(client_for, probes=PROBES, budget_seconds=BUDGET_SECONDS,
     return found
 
 
+def reset_account_settings(client_for, deadline=None, now=time.monotonic):
+    """
+    Put back the account-wide settings a game may change and aws-nuke never
+    touches, and report what could not be put back.
+
+    These are not resources: there is nothing to list and nothing for the
+    nuke to delete, so a game that switches one on and does not switch it off
+    leaves it on for every session after it. The case that made this exist:
+    game106 turns on EBS encryption by default with a key of its own, and on
+    26/11/2026 the nuke deleted the game's custom resource Lambda before
+    CloudFormation got to call its Delete. The setting stayed on, pointing to
+    a key pending deletion, and every EC2 instance in that account failed with
+    Client.InvalidKMSKey.InvalidState, in other games, for other players, for
+    eight days.
+
+    The pool's baseline is the AWS default (off, aws/ebs), and once the nuke
+    is done no key a game created is left to point at, so this resets
+    unconditionally instead of checking whether the key still exists.
+
+    It runs under the sweep's deadline, not one of its own: up to six calls
+    at the probes' timeouts is most of a minute, and spending that before
+    `leftovers` even starts its own clock is how the whole handler outlives
+    the 120s it gets. Past the deadline a call is refused rather than
+    started.
+
+    Same rule as the probes: an answer it cannot get, a call there was no
+    time left to make, or a setting still wrong after the reset, comes back
+    as a line, so the account is retried and not released.
+    """
+    if deadline is None:
+        deadline = now() + BUDGET_SECONDS
+
+    def call(client, operation, **kwargs):
+        """One AWS call, refused rather than started past the deadline."""
+        if now() >= deadline:
+            raise _OutOfTime()
+        return getattr(client, operation)(**kwargs)
+
+    try:
+        ec2, kms = client_for('ec2'), client_for('kms')
+
+        if call(ec2, 'get_ebs_encryption_by_default').get('EbsEncryptionByDefault'):
+            call(ec2, 'disable_ebs_encryption_by_default')
+        if not _is_aws_managed(call, kms,
+                               call(ec2, 'get_ebs_default_kms_key_id').get('KmsKeyId')):
+            call(ec2, 'reset_ebs_default_kms_key_id')
+
+        # Read back instead of trusting the calls: this is the one setting
+        # that has already failed silently once.
+        enabled = call(ec2, 'get_ebs_encryption_by_default').get('EbsEncryptionByDefault')
+        key = call(ec2, 'get_ebs_default_kms_key_id').get('KmsKeyId')
+        if enabled or not _is_aws_managed(call, kms, key):
+            return [f'{EBS_DEFAULT}: still on={enabled}, key={key}']
+    except _OutOfTime:
+        return [f'{EBS_DEFAULT}: could not be reset (out of time)']
+    except Exception as error:  # noqa: BLE001 — same reasoning as in leftovers
+        return [f'{EBS_DEFAULT}: could not be reset ({error.__class__.__name__})']
+
+    return []
+
+
+def _is_aws_managed(call, kms, key_id):
+    """
+    Whether the default EBS key is the AWS managed aws/ebs key.
+
+    Not decidable from the text: an account that never used it reports the
+    alias, but after a reset it reports the bare key ARN of aws/ebs, which
+    looks exactly like a key a game created. A key that no longer exists is
+    the game106 case and is not the AWS one.
+    """
+    if not key_id:
+        return False
+    if key_id.endswith('alias/aws/ebs'):
+        return True
+    try:
+        answer = call(kms, 'describe_key', KeyId=key_id)
+        return answer['KeyMetadata']['KeyManager'] == 'AWS'
+    except ClientError as error:
+        if error.response['Error']['Code'] == 'NotFoundException':
+            return False
+        raise
+
+
 def _name_of(item, field):
     """What to call a leftover in the alert, whatever shape it arrived in."""
     if isinstance(item, dict):
         return item.get(field) or '?'
     return item
+
+
+def sweep(client_for, budget_seconds=BUDGET_SECONDS, now=time.monotonic):
+    """
+    The whole check under one clock: put the account-wide settings back,
+    then ask the account what is still standing.
+
+    One deadline for both halves, and that is the point of this function
+    existing. The reset runs first and `leftovers` would only start counting
+    once it returned, so two budgets in a row can outlive the 120s the Lambda
+    gets — and a timeout is a SIGKILL, which no `except` here can turn into a
+    report. The account would be left CLEANING with no cleanup_failed_at, the
+    one state the janitor never comes back for.
+
+    Settings come first because they are not resources: the nuke never sees
+    them, and putting them back is part of what "clean" means.
+    """
+    deadline = now() + budget_seconds
+
+    return (reset_account_settings(client_for, deadline, now)
+            + leftovers(client_for, PROBES, deadline, now))
 
 
 def client_factory(account_manager, account_id):

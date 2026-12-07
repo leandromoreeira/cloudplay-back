@@ -314,7 +314,14 @@ devolve o que já estava lá.
 
 O `cleanup_result` tem `Timeout: 120`, acima dos 30s do Globals, e a
 varredura usa `PROBE_CONFIG` (connect 3s, read 5s, 2 tentativas) mais um
-orçamento de 45s de relógio entre sondas.
+orçamento de 45s de relógio.
+
+Esse orçamento é **um só para a varredura inteira**, não um por etapa. O
+`sweep()` abre o relógio e passa o mesmo instante-limite para o reset das
+configurações de conta e para as sondas; quem chamasse as duas em sequência,
+cada uma com 45s próprios, somaria 90s de orçamento dentro de uma função de
+120s. Timeout de Lambda é SIGKILL: nenhum `except` daqui vira relatório, e a
+conta fica `CLEANING` sem `cleanup_failed_at`.
 
 O padrão do botocore é um minuto de read timeout, com retry — mais do que a
 função pode viver. Uma sonda pendurada mataria o handler, e exceção saindo do
